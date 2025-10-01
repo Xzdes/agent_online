@@ -1,5 +1,6 @@
 // Онлайн-ветка: безопасное (насколько возможно) извлечение страниц через PowerShell,
 // очистка HTML до текста, извлечение код-блоков, простая дистилляция в ToolSpec.
+// Добавлено: распознавание русских NL-команд арифметики -> выражение.
 
 use std::process::Command;
 
@@ -12,7 +13,6 @@ pub struct Page {
 }
 
 fn allow(url: &str, allowlist: &[String]) -> bool {
-    // очень простой allow: домен должен содержать один из разрешённых фрагментов
     for d in allowlist {
         if url.contains(d) { return true; }
     }
@@ -20,9 +20,7 @@ fn allow(url: &str, allowlist: &[String]) -> bool {
 }
 
 /// Получить страницу по HTTPS через PowerShell `Invoke-WebRequest`.
-/// Требует Windows с PowerShell в PATH. Возвращает пустую строку при ошибке.
 fn web_get_ps(url: &str) -> Option<String> {
-    // -UseBasicParsing для старых версий, на новых игнорируется.
     let output = Command::new("powershell")
         .args([
             "-NoProfile", "-Command",
@@ -34,31 +32,23 @@ fn web_get_ps(url: &str) -> Option<String> {
     if s.trim().is_empty() { None } else { Some(s) }
 }
 
-/// Мини-поиск: если allowlist включает duckduckgo.com — возьмём html-страницу SERP.
-/// Иначе — вернём пусто.
+/// Мини-поиск: DuckDuckGo SERP html (только если разрешён домен).
 fn search_duckduckgo_html(query: &str, allowlist: &[String]) -> Vec<String> {
-    if !allow("duckduckgo.com", allowlist) {
-        return vec![];
-    }
+    if !allow("duckduckgo.com", allowlist) { return vec![]; }
     let q = query.replace(' ', "+");
     let url = format!("https://duckduckgo.com/html/?q={}", q);
     let body = match web_get_ps(&url) { Some(b)=>b, None=>return vec![] };
-    // очень примитивный парсер ссылок: ищем href="http
     let mut out = Vec::new();
     let bytes = body.as_bytes();
     let pat = b"href=\"http";
     let mut i = 0usize;
     while i + pat.len() < bytes.len() {
         if &bytes[i..i+pat.len()] == pat {
-            let mut j = i + 6; // позиция после href="
-            while j < bytes.len() && bytes[j] != b'"' {
-                j += 1;
-            }
+            let mut j = i + 6;
+            while j < bytes.len() && bytes[j] != b'"' { j += 1; }
             if j < bytes.len() {
                 let link = &body[i+6..j];
-                if allow(link, allowlist) {
-                    out.push(link.to_string());
-                }
+                if allow(link, allowlist) { out.push(link.to_string()); }
                 i = j;
             } else { break; }
         }
@@ -68,32 +58,29 @@ fn search_duckduckgo_html(query: &str, allowlist: &[String]) -> Vec<String> {
     out
 }
 
-// Очень простой экстрактор текста из HTML: убрать <script>, <style>, теги.
+// --- Текстовые утилиты ---
+
 fn extract_text(html: &str) -> String {
     let mut s = String::new();
     let mut in_tag = false;
-    let mut in_skip = 0; // 1 = script, 2 = style
+    let mut in_skip = 0; // 1=script, 2=style
     let mut i = 0usize;
     while i < html.len() {
         let ch = html.as_bytes()[i] as char;
         if ch == '<' {
-            // смотрим, не начинается ли <script> / <style> / их закрытия
-            if html[i..].to_ascii_lowercase().starts_with("<script") { in_skip = 1; }
-            if html[i..].to_ascii_lowercase().starts_with("</script") { in_skip = 0; }
-            if html[i..].to_ascii_lowercase().starts_with("<style") { in_skip = 2; }
-            if html[i..].to_ascii_lowercase().starts_with("</style") { in_skip = 0; }
+            let tail = html[i..].to_ascii_lowercase();
+            if tail.starts_with("<script") { in_skip = 1; }
+            if tail.starts_with("</script") { in_skip = 0; }
+            if tail.starts_with("<style") { in_skip = 2; }
+            if tail.starts_with("</style") { in_skip = 0; }
             in_tag = true;
-        } else if ch == '>' {
-            in_tag = false;
-        } else if !in_tag && in_skip == 0 {
-            s.push(ch);
-        }
+        } else if ch == '>' { in_tag = false; }
+        else if !in_tag && in_skip == 0 { s.push(ch); }
         i += 1;
     }
     s
 }
 
-// Выделение «код-блоков» (очень грубо): последовательности между <pre>...</pre> и ```...```
 fn extract_code_blocks(html: &str) -> Vec<String> {
     let mut out = Vec::new();
     let hlow = html.to_ascii_lowercase();
@@ -124,11 +111,9 @@ fn extract_code_blocks(html: &str) -> Vec<String> {
             j = eidx + 3;
         } else { break; }
     }
-
     out
 }
 
-// Простая релевантность: жаккард пересечений токенов цели и текста/кода
 fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -152,7 +137,6 @@ fn jaccard(a: &[String], b: &[String]) -> f64 {
     union += ua.len().saturating_sub(i)+ub.len().saturating_sub(j);
     if union==0 {0.0} else {inter as f64/union as f64}
 }
-
 fn page_score(goal: &str, page: &Page) -> f64 {
     let text = extract_text(&page.body);
     let codes = extract_code_blocks(&page.body).join("\n");
@@ -162,15 +146,59 @@ fn page_score(goal: &str, page: &Page) -> f64 {
     0.5 * jaccard(&g, &t) + 0.5 * jaccard(&g, &c)
 }
 
+// --- NL математика: "сложи 2 и 3" -> "2+3" ---
+
+fn contains_any(hay: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| hay.contains(n))
+}
+
+fn extract_numbers(s: &str) -> Vec<String> {
+    // без regex: собираем числа (включая десятичные)
+    let mut nums = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+            let c = if ch == ',' { '.' } else { ch };
+            cur.push(c);
+        } else {
+            if !cur.is_empty() {
+                nums.push(cur.clone());
+                cur.clear();
+            }
+        }
+    }
+    if !cur.is_empty() { nums.push(cur); }
+    nums
+}
+
+/// Публично: если удалось распознать NL-математику, вернуть выражение для калькулятора.
+pub fn nl_math_to_expr(goal: &str) -> Option<String> {
+    let g = goal.to_ascii_lowercase();
+    let nums = extract_numbers(&g);
+    if nums.len() < 2 { return None; }
+
+    // Определяем оператор
+    let op = if contains_any(&g, &["сложи","прибавь","плюс","+"]) { '+' }
+        else if contains_any(&g, &["вычти","минус","−","-"]) { '-' }
+        else if contains_any(&g, &["умножь","умножить","×","*","на"]) { '*' }
+        else if contains_any(&g, &["подели","раздели","дели","÷","/","на"]) { '/' }
+        else { '+' }; // по умолчанию сложение
+
+    // Строим цепочку: a op b op c ...
+    let mut expr = String::new();
+    for (i, n) in nums.iter().enumerate() {
+        if i > 0 { expr.push(op); }
+        expr.push_str(n);
+    }
+    Some(expr)
+}
+
 // Публичная точка: собрать несколько страниц по allowlist.
-// 1) Если duckduckgo разрешён — сделаем SERP и возьмём первые ссылки по allowlist.
-// 2) Иначе — пытаемся загрузить пару базовых доменов справки (doc.rust-lang.org) по теме.
 pub fn learn_pages(goal: &str, allowlist: &[String]) -> Vec<Page> {
     let mut urls = search_duckduckgo_html(goal, allowlist);
     if urls.is_empty() {
-        // fallback: любимые домены документации
         let hints = [
-            "https://doc.rust-lang.org/book/", 
+            "https://doc.rust-lang.org/book/",
             "https://doc.rust-lang.org/std/",
             "https://developer.mozilla.org/en-US/docs/",
             "https://learn.microsoft.com/en-us/windows/"
@@ -186,15 +214,22 @@ pub fn learn_pages(goal: &str, allowlist: &[String]) -> Vec<Page> {
         }
         if pages.len() >= 4 { break; }
     }
-    // сортировка по релевантности
     pages.sort_by(|a,b| page_score(goal, b).partial_cmp(&page_score(goal, a)).unwrap_or(std::cmp::Ordering::Equal));
     pages
 }
 
-// Дистилляция: строим ToolSpec под один из трёх базовых шаблонов кухни на основе эвристик.
+// Дистилляция: строим ToolSpec под один из шаблонов кухни.
 pub fn distill_to_spec(goal: &str, pages: &[Page]) -> Option<ToolSpec> {
     let gl = goal.to_ascii_lowercase();
-    // Выбор шаблона «по признакам»
+
+    // 0) Если это NL-математика — сразу калькулятор
+    if let Some(_expr) = nl_math_to_expr(goal) {
+        let name = synth_name(goal, "calc");
+        let spec = kitchen::make_spec_math_eval(&name, pages.iter().map(|p| p.url.clone()).collect());
+        return Some(spec);
+    }
+
+    // 1) Иначе выбираем шаблон по признакам
     let template = if gl.contains("upper") || gl.contains("lower") || gl.contains("замени")
         || gl.contains("reverse") || gl.contains("трим") || gl.contains("trim") {
         "string_transform"
@@ -204,45 +239,30 @@ pub fn distill_to_spec(goal: &str, pages: &[Page]) -> Option<ToolSpec> {
         "keyword_filter"
     };
 
-    // Соберём параметры
-    let mut params: Vec<(String, String)> = Vec::new();
-    let mut tests: Vec<(String, String)> = Vec::new();
-    let mut provenance: Vec<String> = Vec::new();
-
-    for p in pages {
-        provenance.push(p.url.clone());
-    }
+    let mut provenance: Vec<String> = pages.iter().map(|p| p.url.clone()).collect();
 
     match template {
         "string_transform" => {
-            // Правила из текста: если увидим слова — включим соответствующие трансформации
             let mut rules = Vec::new();
             if gl.contains("upper") || gl.contains("заглав") { rules.push("upper"); }
             if gl.contains("lower") || gl.contains("нижн") { rules.push("lower"); }
             if gl.contains("reverse") || gl.contains("реверс") || gl.contains("переверн") { rules.push("reverse"); }
             if gl.contains("trim") || gl.contains("обреж") || gl.contains("пробел") { rules.push("trim"); }
-            if gl.contains("замени") { rules.push("replace:  _"); /* заглушка: замена пробела на _ */ }
+            if gl.contains("замени") { rules.push("replace:  _"); }
             if rules.is_empty() { rules.push("trim"); }
-            params.push(("RULES".into(), rules.join(";")));
-            tests.push(("hello world".into(), "HELLO WORLD".into()));
             let name = synth_name(goal, "str");
             return Some(kitchen::make_spec_string_transform(&name, &rules.join(";"), provenance));
         }
         "math_eval" => {
             let name = synth_name(goal, "calc");
-            let mut spec = kitchen::make_spec_math_eval(&name, provenance);
-            tests.push(("7*8".into(), "56".into()));
-            spec.tests = vec![("7*8".into(),"56".into())];
-            return Some(spec);
+            return Some(kitchen::make_spec_math_eval(&name, provenance));
         }
-        _ => { // keyword_filter
-            // Соберём needles из слов цели > 2 символов
+        _ => {
             let mut keys: Vec<String> = tokenize(goal).into_iter().filter(|w| w.len()>2).collect();
             if keys.is_empty() { keys.push("rust".into()); }
             let csv = keys.join(",");
             let name = synth_name(goal, "filter");
-            let spec = kitchen::make_spec_keyword_filter(&name, &csv, provenance);
-            return Some(spec);
+            return Some(kitchen::make_spec_keyword_filter(&name, &csv, provenance));
         }
     }
 }
