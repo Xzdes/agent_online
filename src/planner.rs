@@ -1,5 +1,6 @@
 // Планировщик: токенизация, скоринг, порог "не хватает навыка", переиспользование и синтез из Интернета.
-// Добавлено: NL-математика -> правильные аргументы для calc.
+// NL-математика -> правильные аргументы для calc.
+// keyword_filter -> подаём в stdin заметки (notes), а не исходную команду.
 
 use crate::kitchen;
 use crate::registry::static_tools;
@@ -73,21 +74,30 @@ fn should_try_online(best_score: f64, goal: &str) -> bool {
 fn try_get_dynamic_tool(state: &State, goal: &str) -> Option<(DynamicTool, String, String)> {
     if !state.policy.online { return None; }
 
+    // 1) Страницы + первичная спецификация
     let pages = web::learn_pages(goal, &state.policy.allowlist);
-    let spec_opt = web::distill_to_spec(goal, &pages)?;
+    let spec = web::distill_to_spec(goal, &pages)?;
 
-    // NL-математика: хотим передать выражение, а не исходную фразу
-    let suggested_args = if let Some(expr) = web::nl_math_to_expr(goal) {
-        expr
+    // 2) Предложенные args для stdin инструмента
+    let suggested_args = if spec.template == "math_eval" {
+        if let Some(expr) = web::nl_math_to_expr(goal) { expr } else { goal.to_string() }
+    } else if spec.template == "keyword_filter" {
+        // Вместо эха исходной строки — подадим заметки, чтобы фильтр реально что-то отфильтровал
+        if state.memory.notes.is_empty() {
+            "rust\nai\nml\nhello world".to_string()
+        } else {
+            state.memory.notes.join("\n")
+        }
     } else {
         goal.to_string()
     };
 
-    if let Some(existing) = kitchen::existing_dynamic_for_spec(&spec_opt) {
-        return Some((existing, suggested_args, format!("нашёл существующий инструмент '{}'", spec_opt.name)));
+    // 3) Переиспользование или синтез
+    if let Some(existing) = kitchen::existing_dynamic_for_spec(&spec) {
+        return Some((existing, suggested_args, format!("нашёл существующий инструмент '{}'", spec.name)));
     }
-    if let Some(new_dyn) = kitchen::synthesize_and_publish(state, &spec_opt) {
-        return Some((new_dyn, suggested_args, format!("онлайн-синтезировал инструмент '{}'", spec_opt.name)));
+    if let Some(new_dyn) = kitchen::synthesize_and_publish(state, &spec) {
+        return Some((new_dyn, suggested_args, format!("онлайн-синтезировал инструмент '{}'", spec.name)));
     }
     None
 }
@@ -111,9 +121,11 @@ pub fn decide(state: &State, goal: &str) -> Decision {
         }
     }
 
+    // Лучший статический
     let best = pick_best_static(goal);
     let best_score = score_static_tool(goal, &best);
 
+    // Дефицит навыка → динамический (из сети или готовый)
     if should_try_online(best_score, goal) {
         if let Some((dyn_tool, args, msg)) = try_get_dynamic_tool(state, goal) {
             return Decision {
@@ -124,6 +136,7 @@ pub fn decide(state: &State, goal: &str) -> Decision {
         }
     }
 
+    // Фоллбек — статический
     Decision {
         steps: vec![Step { tool: ToolChoice::Static(best), args: extract_args(goal, best.name), dry_run: false }],
         ask_confirmation: false,

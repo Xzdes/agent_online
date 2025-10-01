@@ -1,5 +1,5 @@
 // "Кухня шаблонов": выбор шаблона, подстановка параметров, компиляция rustc и публикация.
-// Исправлено: keyword_filter теперь тестируется на ПЕРВОМ needle из needles_csv.
+// Чистим warning в калькуляторе (убран лишний mut). keyword_filter — автотест по первому ключу.
 
 use std::fs;
 use std::io;
@@ -73,7 +73,7 @@ use std::io::{self, Read};
 #[derive(Clone, Debug)]
 enum Tok{Num(f64),Op(char)}
 fn tokenize_math(s:&str)->Vec<Tok>{let mut o=Vec::new();let mut c=String::new();
-let mut push=|b:&mut String,o:&mut Vec<Tok>|{if !b.is_empty(){if let Ok(v)=b.parse::<f64>(){o.push(Tok::Num(v));} b.clear();}};
+let push=|b:&mut String,o:&mut Vec<Tok>|{if !b.is_empty(){if let Ok(v)=b.parse::<f64>(){o.push(Tok::Num(v));} b.clear();}};
 for ch in s.chars(){if ch.is_ascii_digit()||ch=='.'{c.push(ch);}else if "+-*/".contains(ch){push(&mut c,&mut o);o.push(Tok::Op(ch));}}
 push(&mut c,&mut o);o}
 fn eval_ltr(t:&[Tok])->Result<f64,&'static str>{if t.is_empty(){return Err("empty");}
@@ -208,8 +208,6 @@ pub fn make_spec_keyword_filter(name: &str, needles_csv: &str, provenance: Vec<S
         hints: vec!["filter".into(),"grep".into(),"поиск".into()],
         params: vec![("NEEDLES".into(), needles_csv.into())],
         provenance,
-        tests: vec![
-            (format!("{}\npython\nml", first), first.to_string()),
-        ],
+        tests: vec![(format!("{}\npython\nml", first), first.to_string())],
     }
 }
